@@ -85,17 +85,44 @@
         gap: 12px;
     }
 
-  .gr-product-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1.5fr) minmax(120px, 0.8fr)
-        minmax(150px, 1fr) minmax(160px, 1fr) auto;
-    align-items: start;
-    gap: 14px;
-    padding: 18px;
-    background: #f8fafc;
-    border: 1px solid #e2e8f0;
-    border-radius: 9px;
-}
+    .gr-product-row {
+        display: grid;
+        grid-template-columns: minmax(190px, 1.5fr) minmax(130px, 0.8fr)
+            minmax(150px, 1fr) minmax(160px, 1fr) auto;
+        align-items: start;
+        gap: 14px;
+        padding: 18px;
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 9px;
+    }
+
+    .gr-product-summary {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 7px;
+        margin-top: 10px;
+    }
+
+    .gr-summary-item {
+        padding: 8px;
+        background: #fff;
+        border: 1px solid #e2e8f0;
+        border-radius: 7px;
+        min-width: 0;
+    }
+
+    .gr-summary-item small {
+        display: block;
+        color: #64748b;
+        font-size: 11px;
+        margin-bottom: 3px;
+    }
+
+    .gr-summary-item strong {
+        color: #1e293b;
+        font-size: 13px;
+    }
 
 .gr-product-row .gr-remove-btn {
     align-self: start;
@@ -176,6 +203,10 @@
             grid-template-columns: 1fr;
         }
 
+        .gr-product-summary {
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+
         .gr-form-footer {
             flex-direction: column;
         }
@@ -224,8 +255,8 @@
 
         <div class="gr-empty-state">
             <strong>Purchase Order Belum Tersedia</strong>
-            Belum ada Purchase Order berstatus Approved yang dapat
-            digunakan untuk mencatat penerimaan barang.
+            Belum ada Purchase Order yang masih memiliki barang
+            belum diterima untuk dicatat melalui Goods Receipt.
         </div>
 
     @else
@@ -338,18 +369,35 @@
                                         -- Pilih Produk --
                                     </option>
                                 </select>
+
+                                <div class="gr-product-summary">
+                                    <div class="gr-summary-item">
+                                        <small>Jumlah Pesanan</small>
+                                        <strong class="ordered-quantity">-</strong>
+                                    </div>
+                                    <div class="gr-summary-item">
+                                        <small>Sudah Diterima</small>
+                                        <strong class="previous-quantity">-</strong>
+                                    </div>
+                                    <div class="gr-summary-item">
+                                        <small>Sisa Pesanan</small>
+                                        <strong class="remaining-quantity">-</strong>
+                                    </div>
+                                </div>
                             </div>
 
                             <div class="form-group">
-                                <label>Jumlah Diterima</label>
+                                <label>Jumlah Diterima Sekarang</label>
 
                                 <input
                                     type="number"
                                     name="products[{{ $index }}][received_quantity]"
+                                    class="received-quantity-input"
                                     min="1"
                                     value="{{ $item['received_quantity'] ?? '' }}"
                                     required
                                 >
+                                <small class="gr-help">Isi sesuai jumlah aktual yang diterima.</small>
                             </div>
 
                             <div class="form-group">
@@ -433,57 +481,62 @@
 
     let productIndex = {{ count($oldProducts) }};
 
-    // Data produk berdasarkan Purchase Order
-    const productsByPo = @json(
-        $purchaseOrders->mapWithKeys(function ($po) {
-            return [
-                $po->po_id => $po->details->map(function ($detail) {
-                    return [
-                        'product_id' => $detail->product_id,
-                        'product_name' => $detail->product->product_name ?? 'Produk',
-                        'method' => $detail->product->stock_removal_method ?? ''
-                    ];
-                })->values()->all()
-            ];
-        })
-    );
+    // Data produk dan ringkasan penerimaan sudah disiapkan oleh controller.
+    const productsByPo = @json($productsByPo);
 
-    // Memperbarui pilihan produk berdasarkan PO
+    function updateProductSummary(row) {
+        const select = row.querySelector('.product-select');
+        const selectedOption = select.selectedOptions[0];
+        const product = selectedOption?.dataset.product
+            ? JSON.parse(selectedOption.dataset.product)
+            : null;
+        const quantityInput = row.querySelector('.received-quantity-input');
+
+        row.querySelector('.ordered-quantity').textContent =
+            product ? product.ordered_quantity : '-';
+        row.querySelector('.previous-quantity').textContent =
+            product ? product.previous_quantity : '-';
+        row.querySelector('.remaining-quantity').textContent =
+            product ? product.remaining_quantity : '-';
+
+        if (product) {
+            quantityInput.max = product.remaining_quantity;
+            quantityInput.disabled = false;
+        } else {
+            quantityInput.removeAttribute('max');
+            quantityInput.value = '';
+            quantityInput.disabled = true;
+        }
+    }
+
+    // Memperbarui pilihan produk berdasarkan PO yang dipilih.
     function updateProductOptions() {
-
         const selectedPO = poSelect.value;
         const products = productsByPo[selectedPO] || [];
 
         container.querySelectorAll('.product-row').forEach(row => {
-
             const select = row.querySelector('.product-select');
             const previousValue = select.value;
 
             select.innerHTML = '';
-
             select.add(new Option('-- Pilih Produk --', ''));
 
             products.forEach(product => {
-
                 const option = new Option(
                     product.product_name,
                     product.product_id
                 );
 
                 option.dataset.method = product.method;
-
+                option.dataset.product = JSON.stringify(product);
                 select.add(option);
             });
 
-            // Pertahankan pilihan jika masih tersedia
-            if (
-                products.some(
-                    product => String(product.product_id) === previousValue
-                )
-            ) {
+            if (products.some(product => String(product.product_id) === previousValue)) {
                 select.value = previousValue;
             }
 
+            updateProductSummary(row);
             updateExpirationRequirement(row);
         });
     }
@@ -509,10 +562,9 @@
     container.addEventListener('change', function (event) {
 
         if (event.target.classList.contains('product-select')) {
-
-            updateExpirationRequirement(
-                event.target.closest('.product-row')
-            );
+            const row = event.target.closest('.product-row');
+            updateProductSummary(row);
+            updateExpirationRequirement(row);
         }
     });
 
@@ -538,6 +590,11 @@
         });
 
         row.querySelector('.expiration-input').required = false;
+        row.querySelector('.received-quantity-input').disabled = true;
+        row.querySelector('.received-quantity-input').removeAttribute('max');
+        row.querySelector('.ordered-quantity').textContent = '-';
+        row.querySelector('.previous-quantity').textContent = '-';
+        row.querySelector('.remaining-quantity').textContent = '-';
 
         // Perbarui indeks input
         row.querySelectorAll('[name]').forEach(input => {
@@ -596,9 +653,15 @@
                     oldProduct.product_id;
             }
 
+            updateProductSummary(row);
             updateExpirationRequirement(row);
         });
     }
+
+    // Pastikan field jumlah hanya aktif setelah produk dipilih.
+    container.querySelectorAll('.product-row').forEach(row => {
+        updateProductSummary(row);
+    });
 </script>
 
 @endif

@@ -31,6 +31,7 @@ class GoodsReceiptController extends Controller
 
     public function create()
     {
+        // Ambil PO yang sudah disetujui beserta detail produknya.
         $purchaseOrders = PurchaseOrder::with([
             'supplier',
             'details.product'
@@ -39,7 +40,68 @@ class GoodsReceiptController extends Controller
             ->orderBy('po_id', 'desc')
             ->get();
 
-        return view('goods-receipts.create', compact('purchaseOrders'));
+        // Hitung seluruh jumlah yang sudah diterima untuk PO tersebut.
+        $receivedTotals = [];
+
+        if ($purchaseOrders->isNotEmpty()) {
+            $previousReceipts = GoodsReceipt::with('details')
+                ->whereIn('po_id', $purchaseOrders->pluck('po_id'))
+                ->get();
+
+            foreach ($previousReceipts as $previousReceipt) {
+                foreach ($previousReceipt->details as $detail) {
+                    $key = $previousReceipt->po_id . '-' . $detail->product_id;
+
+                    $receivedTotals[$key] =
+                        ($receivedTotals[$key] ?? 0) + (int) $detail->received_quantity;
+                }
+            }
+        }
+
+        // Tambahkan informasi jumlah diterima dan sisa ke setiap detail PO.
+        // Produk yang sudah terpenuhi tidak ditampilkan lagi pada form GR.
+        $purchaseOrders = $purchaseOrders->map(function ($po) use ($receivedTotals) {
+            $remainingDetails = $po->details->map(function ($detail) use ($po, $receivedTotals) {
+                $key = $po->po_id . '-' . $detail->product_id;
+                $orderedQuantity = (int) $detail->ordered_quantity;
+                $receivedQuantity = (int) ($receivedTotals[$key] ?? 0);
+                $remainingQuantity = max(0, $orderedQuantity - $receivedQuantity);
+
+                $detail->setAttribute('ordered_quantity_display', $orderedQuantity);
+                $detail->setAttribute('previously_received_quantity', $receivedQuantity);
+                $detail->setAttribute('remaining_quantity', $remainingQuantity);
+
+                return $detail;
+            })->filter(function ($detail) {
+                return $detail->remaining_quantity > 0;
+            })->values();
+
+            $po->setRelation('details', $remainingDetails);
+
+            return $po;
+        })->filter(function ($po) {
+            // PO hanya tersedia jika masih ada minimal satu produk yang belum terpenuhi.
+            return $po->details->isNotEmpty();
+        })->values();
+
+        // Siapkan data JavaScript di controller agar directive Blade @json
+        // tidak perlu memproses closure bertingkat di dalam file Blade.
+        $productsByPo = $purchaseOrders->mapWithKeys(function ($po) {
+            return [
+                $po->po_id => $po->details->map(function ($detail) {
+                    return [
+                        'product_id' => $detail->product_id,
+                        'product_name' => $detail->product->product_name ?? 'Produk',
+                        'method' => $detail->product->stock_removal_method ?? '',
+                        'ordered_quantity' => $detail->ordered_quantity_display,
+                        'previous_quantity' => $detail->previously_received_quantity,
+                        'remaining_quantity' => $detail->remaining_quantity,
+                    ];
+                })->values()->all(),
+            ];
+        })->all();
+
+        return view('goods-receipts.create', compact('purchaseOrders', 'productsByPo'));
     }
 
     public function store(Request $request)
@@ -48,7 +110,7 @@ class GoodsReceiptController extends Controller
             'receipt_date' => 'required|date',
             'po_id' => 'required|exists:purchase_order,po_id',
             'products' => 'required|array|min:1',
-            'products.*.product_id' => 'required|distinct|exists:product,product_id',
+            'products.*.product_id' => 'required|exists:product,product_id',
             'products.*.received_quantity' => 'required|integer|min:1',
             'products.*.batch_number' => 'required|string|max:100',
             'products.*.expiration_date' => 'nullable|date|after:receipt_date',
@@ -92,10 +154,20 @@ class GoodsReceiptController extends Controller
                 }
             }
 
-            // 4. Validasi produk dan jumlah penerimaan.
-            foreach ($validated['products'] as $item) {
+            // 4. Jumlahkan baris berdasarkan produk terlebih dahulu.
+            // Ini juga menjaga validasi jika satu produk diterima dalam beberapa batch/lot.
+            $currentReceiptTotals = [];
 
+            foreach ($validated['products'] as $item) {
                 $productId = $item['product_id'];
+
+                $currentReceiptTotals[$productId] =
+                    ($currentReceiptTotals[$productId] ?? 0)
+                    + (int) $item['received_quantity'];
+            }
+
+            // Validasi total penerimaan setiap produk terhadap sisa PO.
+            foreach ($currentReceiptTotals as $productId => $currentQuantity) {
 
                 if (!$orderedProducts->has($productId)) {
                     throw ValidationException::withMessages([
@@ -104,21 +176,23 @@ class GoodsReceiptController extends Controller
                 }
 
                 $orderedQuantity =
-                    $orderedProducts[$productId]->ordered_quantity;
+                    (int) $orderedProducts[$productId]->ordered_quantity;
 
                 $previousQuantity =
-                    $receivedTotals[$productId] ?? 0;
+                    (int) ($receivedTotals[$productId] ?? 0);
 
-                $remainingQuantity =
-                    $orderedQuantity - $previousQuantity;
+                $remainingQuantity = max(0, $orderedQuantity - $previousQuantity);
 
-                if ($item['received_quantity'] > $remainingQuantity) {
+                if ($currentQuantity > $remainingQuantity) {
                     throw ValidationException::withMessages([
-                        'products' => 'Jumlah penerimaan melebihi sisa pesanan produk.',
+                        'products' => 'Total jumlah penerimaan melebihi sisa pesanan produk.',
                     ]);
                 }
+            }
 
-                $product = Product::findOrFail($productId);
+            // Validasi tambahan untuk setiap baris, termasuk aturan FEFO.
+            foreach ($validated['products'] as $item) {
+                $product = Product::findOrFail($item['product_id']);
 
                 if (
                     $product->stock_removal_method === 'FEFO'
